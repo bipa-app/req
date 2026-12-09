@@ -27,7 +27,8 @@ use std::future::Future;
 /// Default per-phase timeout: the most time spent awaiting the response
 /// headers, and the longest gap allowed between two response-body chunks.
 /// Bounds a stalled peer without capping the total time of a legitimately
-/// large download. Override per client with [`Client::with_timeout`].
+/// large download. Override per client with [`Client::with_timeout`]; bound the
+/// whole exchange with [`Client::with_timeout_total`].
 const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Clone)]
@@ -35,6 +36,8 @@ pub struct Client {
     pub uri: Uri,
     pub name: &'static str,
     timeout: std::time::Duration,
+    timeout_total: Option<std::time::Duration>,
+    body_bytes_max: Option<usize>,
     hyper: hyper_util::client::legacy::Client<
         hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
         http_body_util::combinators::BoxBody<Bytes, BodyError>,
@@ -53,6 +56,29 @@ impl Client {
     #[must_use]
     pub fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Bounds the whole exchange: the longest from the request's first poll to
+    /// its response body's last byte. A peer that keeps every gap under the
+    /// per-phase timeout can hold a request this long and no longer; past it the
+    /// request fails with [`Error::Timeout`], as on a stall, and its span gets a
+    /// `timeout_total elapsed` event: the total timeout, not a per-phase one,
+    /// ended the request. Unbounded by default.
+    #[must_use]
+    pub fn with_timeout_total(mut self, timeout_total: std::time::Duration) -> Self {
+        self.timeout_total = Some(timeout_total);
+        self
+    }
+
+    /// Bounds the response body: one longer than `bytes_max` fails with
+    /// [`Error::BodyTooLarge`] at the chunk that crosses the limit, so the
+    /// buffer holds at most `bytes_max` of body, though growing it may reserve
+    /// up to about twice that, and the chunk that crossed is dropped. Unbounded
+    /// by default.
+    #[must_use]
+    pub fn with_body_bytes_max(mut self, bytes_max: usize) -> Self {
+        self.body_bytes_max = Some(bytes_max);
         self
     }
 }
@@ -89,6 +115,8 @@ pub fn client(name: &'static str, uri: Uri) -> Client {
         uri,
         name,
         timeout: DEFAULT_TIMEOUT,
+        timeout_total: None,
+        body_bytes_max: None,
         hyper,
         duration,
         tracer,
@@ -110,6 +138,12 @@ pub enum Error {
     Read(hyper::Error),
     #[error("timeout")]
     Timeout,
+    /// The body passed the client's limit after the head arrived with `status`.
+    #[error("body over {bytes_max} bytes (status {status})")]
+    BodyTooLarge {
+        status: StatusCode,
+        bytes_max: usize,
+    },
 }
 
 fn res_process(
@@ -122,6 +156,8 @@ fn res_process(
     let service_name = c.name;
     let duration = c.duration.clone();
     let timeout = c.timeout;
+    let timeout_total = c.timeout_total;
+    let body_bytes_max = c.body_bytes_max;
     let instant = std::time::Instant::now();
 
     async move {
@@ -131,7 +167,20 @@ fn res_process(
         // `status` is captured the moment the headers arrive, so telemetry can
         // attribute even a failed or timed-out body read to its response code.
         let mut status = None;
-        let result = drain(&mut status, timeout, request).await;
+        let drained = drain(&mut status, timeout, body_bytes_max, request);
+        let result = match timeout_total {
+            Some(timeout_total) => match tokio::time::timeout(timeout_total, drained).await {
+                Ok(result) => result,
+                Err(_elapsed) => {
+                    // The caller gets the same `Timeout` as on a stall; the
+                    // event says the total timeout, not a per-phase one, ended
+                    // the request.
+                    span.add_event("timeout_total elapsed", Vec::new());
+                    Err(Error::Timeout)
+                }
+            },
+            None => drained.await,
+        };
 
         match &result {
             Ok(_) => span.set_status(opentelemetry::trace::Status::Ok),
@@ -164,12 +213,14 @@ fn res_process(
 }
 
 // Resolves the response and drains the body, bounding each phase by `timeout`:
-// the wait for the headers, and every gap between body chunks. Reports the
-// response status through `status` as soon as the headers arrive, so a slow or
-// stalled body is still attributable to its status code.
+// the wait for the headers, and every gap between body chunks. Refuses a body
+// past `body_bytes_max` at the chunk that crosses it. Reports the response status
+// through `status` as soon as the headers arrive, so a slow, stalled or
+// refused body is still attributable to its status code.
 async fn drain(
     status: &mut Option<StatusCode>,
     timeout: std::time::Duration,
+    body_bytes_max: Option<usize>,
     request: Result<ResponseFuture, Error>,
 ) -> Result<(StatusCode, Bytes), Error> {
     let response = match tokio::time::timeout(timeout, request?).await {
@@ -186,6 +237,14 @@ async fn drain(
         match tokio::time::timeout(timeout, body.frame()).await {
             Ok(Some(frame)) => {
                 if let Ok(data) = frame.map_err(Error::Read)?.into_data() {
+                    if let Some(bytes_max) = body_bytes_max
+                        && buf.len().saturating_add(data.len()) > bytes_max
+                    {
+                        return Err(Error::BodyTooLarge {
+                            status: code,
+                            bytes_max,
+                        });
+                    }
                     buf.extend_from_slice(&data);
                 }
             }
@@ -408,7 +467,7 @@ macro_rules! span {
 
 #[cfg(test)]
 mod test {
-    use super::{DEFAULT_TIMEOUT, Error, client};
+    use super::{Client, DEFAULT_TIMEOUT, Error, StatusCode, client};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -438,22 +497,12 @@ mod test {
 
     #[test]
     fn redacted_request_records_the_route_template() {
-        use opentelemetry::trace::TracerProvider as _;
-        use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
-
-        let exporter = InMemorySpanExporter::default();
-        let provider = SdkTracerProvider::builder()
-            .with_simple_exporter(exporter.clone())
-            .build();
-        let mut client = client("test", hyper::Uri::from_static("/uri"));
-        client.tracer = std::sync::Arc::new(opentelemetry::global::BoxedTracer::new(Box::new(
-            provider.tracer("test"),
-        )));
+        let (client, spans) = traced(client("test", hyper::Uri::from_static("/uri")));
 
         drop(req!(client; GET, "/oi/{}", "blz";));
         drop(req!(client; GET, "/oi/{}", redacted, "blz"; "auth" => "yo"));
 
-        let urls = exporter
+        let urls = spans
             .get_finished_spans()
             .expect("finished spans")
             .iter()
@@ -471,6 +520,32 @@ mod test {
 
         let client = client.with_timeout(Duration::from_secs(120));
         assert_eq!(client.timeout, Duration::from_secs(120));
+    }
+
+    // `client` with its spans kept in memory, for the tests that read them.
+    fn traced(mut client: Client) -> (Client, opentelemetry_sdk::trace::InMemorySpanExporter) {
+        use opentelemetry::trace::TracerProvider as _;
+        use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        client.tracer = std::sync::Arc::new(opentelemetry::global::BoxedTracer::new(Box::new(
+            provider.tracer("test"),
+        )));
+        (client, exporter)
+    }
+
+    // The names of the events on the spans `spans` holds.
+    fn span_events(spans: &opentelemetry_sdk::trace::InMemorySpanExporter) -> Vec<String> {
+        spans
+            .get_finished_spans()
+            .expect("finished spans")
+            .iter()
+            .flat_map(|span| span.events.iter())
+            .map(|event| event.name.to_string())
+            .collect()
     }
 
     // Serves `handler` on the first connection and returns the base URI.
@@ -519,8 +594,122 @@ mod test {
         })
         .await;
 
-        let client = client("test", uri).with_timeout(Duration::from_millis(100));
+        // The total timeout is far off: the per-phase timeout ends the stall,
+        // and its span has no total timeout's event.
+        let (client, spans) = traced(
+            client("test", uri)
+                .with_timeout(Duration::from_millis(100))
+                .with_timeout_total(Duration::from_secs(10)),
+        );
         let result = req!(client; GET, "/",;).await;
         assert!(matches!(&result, Err(Error::Timeout)), "got {result:?}");
+        assert_eq!(span_events(&spans), Vec::<String>::new());
+    }
+
+    // Serves one response: `head`, then `body` in one write, then holds the
+    // connection open.
+    async fn serve_once(head: &'static str, body: Vec<u8>) -> hyper::Uri {
+        spawn_server(move |mut sock| async move {
+            sock.read_exact(&mut [0u8; 1]).await.expect("read request");
+            sock.write_all(head.as_bytes())
+                .await
+                .expect("write headers");
+            sock.write_all(&body).await.expect("write body");
+            sock.flush().await.expect("flush");
+            std::future::pending::<()>().await;
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn refuses_a_body_past_its_limit() {
+        let uri = serve_once(
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 101\r\n\r\n",
+            vec![b'a'; 101],
+        )
+        .await;
+
+        let client = client("test", uri).with_body_bytes_max(100);
+        let result = req!(client; GET, "/",;).await;
+        // The error keeps the head's status, a 429 here.
+        assert!(
+            matches!(
+                &result,
+                Err(Error::BodyTooLarge { status, bytes_max: 100 })
+                    if *status == StatusCode::TOO_MANY_REQUESTS
+            ),
+            "got {result:?}"
+        );
+    }
+
+    // Each chunk is under the limit, and together they pass it: the limit
+    // counts the body read so far, not each chunk. Chunked framing makes hyper
+    // yield each chunk as its own frame.
+    #[tokio::test]
+    async fn refuses_a_body_whose_chunks_pass_its_limit_together() {
+        let body = [
+            b"3c\r\n".as_slice(),
+            &[b'a'; 60],
+            b"\r\n29\r\n",
+            &[b'a'; 41],
+            b"\r\n0\r\n\r\n",
+        ]
+        .concat();
+        let uri = serve_once(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+            body,
+        )
+        .await;
+
+        let client = client("test", uri).with_body_bytes_max(100);
+        let result = req!(client; GET, "/",;).await;
+        assert!(
+            matches!(
+                &result,
+                Err(Error::BodyTooLarge { status, bytes_max: 100 }) if *status == StatusCode::OK
+            ),
+            "got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn takes_a_body_at_its_limit() {
+        let uri = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n",
+            vec![b'a'; 100],
+        )
+        .await;
+
+        let client = client("test", uri).with_body_bytes_max(100);
+        let (status, body) = req!(client; GET, "/",;).await.expect("a body at its limit");
+        assert_eq!((status, body.len()), (StatusCode::OK, 100));
+    }
+
+    #[tokio::test]
+    async fn the_total_timeout_bounds_a_trickling_body() {
+        let uri = spawn_server(|mut sock| async move {
+            sock.read_exact(&mut [0u8; 1]).await.expect("read request");
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n")
+                .await
+                .expect("write headers");
+            // A byte every 50 ms: every gap well under the per-phase timeout, 2 s
+            // in all.
+            for _ in 0..40 {
+                if sock.write_all(b"a").await.is_err() || sock.flush().await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+
+        let (client, spans) = traced(
+            client("test", uri)
+                .with_timeout(Duration::from_secs(1))
+                .with_timeout_total(Duration::from_millis(300)),
+        );
+        let result = req!(client; GET, "/",;).await;
+        assert!(matches!(&result, Err(Error::Timeout)), "got {result:?}");
+        assert_eq!(span_events(&spans), ["timeout_total elapsed"]);
     }
 }
